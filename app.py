@@ -9,7 +9,11 @@ import unicodedata
 import json
 import os
 
-st.set_page_config(layout="wide")
+st.set_page_config(
+    page_title="Gestor de ServiceDesk",
+    page_icon="📈​",
+    layout="wide"
+)
 
 # ==============================
 # CONFIG
