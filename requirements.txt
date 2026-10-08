@@ -4,5 +4,4 @@ requests
 beautifulsoup4
 pandas
 typing_extensions<4.15
-
-
+plotly
