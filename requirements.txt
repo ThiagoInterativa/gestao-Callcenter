@@ -1,0 +1,7 @@
+streamlit==1.45.1
+starlette==0.46.2
+requests
+beautifulsoup4
+pandas
+typing_extensions<4.15
+plotly
