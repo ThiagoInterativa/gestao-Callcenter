@@ -2,7 +2,6 @@ import streamlit as st
 import requests
 from bs4 import BeautifulSoup
 import pandas as pd
-import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import unicodedata
@@ -32,16 +31,18 @@ KANBAN_USER = st.secrets["KANBAN_USER"]
 KANBAN_PASS = st.secrets["KANBAN_PASS"]
 
 TAREFAS_FILE = "tarefas_pendentes.json"
+HTTP_TIMEOUT = 4
+MAX_HISTORICO = 300
 
 # ==============================
 # CONTROLE DE ATUALIZAÇÃO (BARRA LATERAL)
 # ==============================
 st.sidebar.header("⚙️ Configurações")
 refresh_rate = st.sidebar.slider(
-    "Tempo de atualização (segundos)", 
-    min_value=10, 
-    max_value=300, 
-    value=30, 
+    "Tempo de atualização (segundos)",
+    min_value=10,
+    max_value=300,
+    value=30,
     step=5
 )
 
@@ -124,7 +125,7 @@ body {
 def renderizar_botao_audio():
     audio_url = "https://notificationsounds.com/storage/sounds/file-sounds-1150-pristine.mp3"
     tocar_agora = "true" if st.session_state.get("play_alert", False) else "false"
-    
+
     sound_html = f"""
     <div style="display: flex; justify-content: flex-end; align-items: center; height: 40px;">
         <button id="btn-ativar-som" onclick="testarEAtivarSom()" style="
@@ -181,8 +182,11 @@ def carregar_tarefas_salvas():
     return {}
 
 def salvar_tarefas(tarefas):
-    with open(TAREFAS_FILE, "w", encoding="utf-8") as f:
-        json.dump(tarefas, f, indent=4, ensure_ascii=False)
+    try:
+        with open(TAREFAS_FILE, "w", encoding="utf-8") as f:
+            json.dump(tarefas, f, indent=4, ensure_ascii=False)
+    except Exception:
+        pass
 
 # ==============================
 # UTILS
@@ -193,83 +197,130 @@ def remover_acentos(txt):
         if unicodedata.category(c) != 'Mn'
     )
 
+def sessao_pabx_valida(html_text, final_url):
+    if not html_text or final_url == LOGIN_URL or "login" in final_url.lower():
+        return False
+    soup = BeautifulSoup(html_text, "html.parser")
+    if soup.find("input", {"name": "senha"}) or soup.find("input", {"name": "login"}):
+        return False
+    return soup.find("table") is not None
+
+def sessao_kanban_valida(html_text, final_url):
+    if not html_text or "AuthController" in final_url or "action=login" in final_url:
+        return False
+    soup = BeautifulSoup(html_text, "html.parser")
+    if soup.find("input", {"name": "password"}) and soup.find("input", {"name": "username"}):
+        return False
+    return True
+
 # ==============================
 # LOGINS E SCRAPING
 # ==============================
 def login():
     session = requests.Session()
     try:
-        r = session.get(LOGIN_URL)
+        r = session.get(LOGIN_URL, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
-        token = soup.find("input", {"name": "_token"})["value"]
+        token_el = soup.find("input", {"name": "_token"})
+        if not token_el or not token_el.get("value"):
+            return None
 
         payload = {
             "login": EMAIL,
             "senha": SENHA,
-            "_token": token
+            "_token": token_el["value"]
         }
-        res = session.post(LOGIN_URL, data=payload)
-        return session if res.url != LOGIN_URL else None
+        res = session.post(LOGIN_URL, data=payload, timeout=HTTP_TIMEOUT)
+        res.raise_for_status()
+        if res.url == LOGIN_URL:
+            return None
+        return session
     except Exception:
         return None
 
 def login_kanban():
     session = requests.Session()
     try:
-        r = session.get("https://kanban.interativanet.com.br/?controller=AuthController&action=login")
+        r = session.get(
+            "https://kanban.interativanet.com.br/?controller=AuthController&action=login",
+            timeout=HTTP_TIMEOUT
+        )
+        r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
         csrf_token = soup.find("input", {"name": "csrf_token"})
-        
+
         payload = {
             "username": KANBAN_USER,
             "password": KANBAN_PASS
         }
 
-        if csrf_token:
+        if csrf_token and csrf_token.get("value"):
             payload["csrf_token"] = csrf_token["value"]
 
-        session.post(KANBAN_LOGIN_URL, data=payload)
+        res = session.post(KANBAN_LOGIN_URL, data=payload, timeout=HTTP_TIMEOUT)
+        res.raise_for_status()
+        if not sessao_kanban_valida(res.text, res.url):
+            return None
         return session
     except Exception:
         return None
 
-def get_agentes(session):
-    try:
-        r = session.get(MONITOR_URL)
-        soup = BeautifulSoup(r.text, "html.parser")
-        tabela = soup.find("table")
-        agentes = []
+def _parse_agentes(html_text):
+    soup = BeautifulSoup(html_text, "html.parser")
+    tabela = soup.find("table")
+    agentes = []
 
-        if not tabela:
-            return []
-
-        for linha in tabela.find_all("tr"):
-            cols = linha.find_all("td")
-            if len(cols) >= 3:
-                nome = cols[0].get_text(" ", strip=True).split("Última chamada")[0].strip()
-                status_txt = remover_acentos(cols[2].get_text(strip=True).lower())
-
-                if "pausa" in status_txt:
-                    status = "pausa"
-                elif "ocupado" in status_txt or "falando" in status_txt:
-                    status = "ocupado"
-                elif "livre" in status_txt:
-                    status = "livre"
-                elif "indisponivel" in status_txt:
-                    status = "offline"
-                else:
-                    status = "offline"
-
-                if nome:
-                    agentes.append((nome, status))
-        return agentes
-    except Exception:
+    if not tabela:
         return []
 
+    for linha in tabela.find_all("tr"):
+        cols = linha.find_all("td")
+        if len(cols) >= 3:
+            nome = cols[0].get_text(" ", strip=True).split("Última chamada")[0].strip()
+            status_txt = remover_acentos(cols[2].get_text(strip=True).lower())
+
+            if "pausa" in status_txt:
+                status = "pausa"
+            elif "ocupado" in status_txt or "falando" in status_txt:
+                status = "ocupado"
+            elif "livre" in status_txt:
+                status = "livre"
+            elif "indisponivel" in status_txt:
+                status = "offline"
+            else:
+                status = "offline"
+
+            if nome:
+                agentes.append((nome, status))
+    return agentes
+
+def get_agentes(session):
+    if not session:
+        session = login()
+        st.session_state.session = session
+        if not session:
+            return st.session_state.get("ultimo_agentes", [])
+
+    try:
+        r = session.get(MONITOR_URL, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        if not sessao_pabx_valida(r.text, r.url):
+            st.session_state.session = None
+            return st.session_state.get("ultimo_agentes", [])
+
+        agentes = _parse_agentes(r.text)
+        st.session_state.ultimo_agentes = agentes
+        return agentes
+    except Exception:
+        st.session_state.session = None
+        return st.session_state.get("ultimo_agentes", [])
+
+@st.cache_data(ttl=30, show_spinner=False)
 def login_e_get_status_whatsflux():
     login_api_url = "https://api.whatsflux.com.br/auth/login"
     users_api_url = "https://api.whatsflux.com.br/users"
-    
+
     session = requests.Session()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -279,20 +330,25 @@ def login_e_get_status_whatsflux():
         "Origin": "https://app.whatsflux.com.br"
     }
     session.headers.update(headers)
-    
+
     tecnicos_alvo = ["Leonardo", "Matheus", "Gabriel", "Ramon", "Thiago", "Vinicius"]
     status_tecnicos = {nome: "offline" for nome in tecnicos_alvo}
-    
+
     try:
         email_whats = st.secrets["WHATSFLUX_EMAIL"]
         senha_whats = st.secrets["WHATSFLUX_SENHA"]
     except KeyError:
         return "Configure o Secrets (WHATSFLUX_EMAIL / WHATSFLUX_SENHA)", {}
 
+    def normalizar(texto):
+        if not texto:
+            return ""
+        return unicodedata.normalize('NFKD', texto).encode('ASCII', 'ignore').decode('ASCII').lower().strip()
+
     try:
         payload = {"email": email_whats, "password": senha_whats}
-        res_login = session.post(login_api_url, json=payload, timeout=10)
-        
+        res_login = session.post(login_api_url, json=payload, timeout=HTTP_TIMEOUT)
+
         if res_login.status_code not in [200, 201, 302]:
             return f"Falha Auth (HTTP {res_login.status_code})", {}
 
@@ -301,43 +357,64 @@ def login_e_get_status_whatsflux():
         if token:
             session.headers.update({"Authorization": f"Bearer {token}"})
 
-        res_users = session.get(users_api_url, timeout=10)
+        res_users = session.get(users_api_url, timeout=HTTP_TIMEOUT)
+        if res_users.status_code in [401, 403]:
+            res_login = session.post(login_api_url, json=payload, timeout=HTTP_TIMEOUT)
+            if res_login.status_code in [200, 201, 302]:
+                dados_resposta = res_login.json()
+                token = dados_resposta.get("token") or dados_resposta.get("access_token")
+                if token:
+                    session.headers.update({"Authorization": f"Bearer {token}"})
+                res_users = session.get(users_api_url, timeout=HTTP_TIMEOUT)
+
         if res_users.status_code != 200:
             return f"Erro API Users ({res_users.status_code})", {}
-            
+
         resposta_json = res_users.json()
         dados_usuarios = resposta_json.get("users", [])
-
-        def normalizar(texto):
-            if not texto: return ""
-            return unicodedata.normalize('NFKD', texto).encode('ASCII', 'ignore').decode('ASCII').lower().strip()
 
         for usuario in dados_usuarios:
             nome_usuario = usuario.get("name", "")
             is_online = usuario.get("online", False)
             nome_usuario_limpo = normalizar(nome_usuario)
-            
+
             for tecnico in tecnicos_alvo:
                 tecnico_limpo = normalizar(tecnico)
                 if tecnico_limpo in nome_usuario_limpo and is_online:
                     status_tecnicos[tecnico] = "online"
 
         return "OK", status_tecnicos
+    except requests.exceptions.Timeout:
+        return "Timeout na conexão com WhatsFlux", {}
     except Exception as e:
         return f"Erro de Conexão ({str(e)[:20]})", {}
 
+def _buscar_html_kanban(session_kb):
+    r = session_kb.get(KANBAN_URL, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    if not sessao_kanban_valida(r.text, r.url):
+        st.session_state.session_kanban = None
+        return None
+    return r.text
+
 def atualizar_kanban(session_kb):
     """
-    Sincroniza com o Kanban sem duplicar tarefas e respeita as edições locais.
+    Sincroniza com o Kanban no intervalo definido sem duplicar tarefas e respeita as edições locais.
     """
-    if not session_kb:
-        return
-    
     try:
-        r = session_kb.get(KANBAN_URL)
-        soup = BeautifulSoup(r.text, "html.parser")
+        if not session_kb:
+            session_kb = login_kanban()
+            st.session_state.session_kanban = session_kb
+            if not session_kb:
+                return
+
+        html_kanban = _buscar_html_kanban(session_kb)
+        if not html_kanban:
+            return
+
+        soup = BeautifulSoup(html_kanban, "html.parser")
         atividades = soup.find_all("div", class_="activity-content")
-        
+
         tarefas_atuais = st.session_state.tarefas_kanban.copy()
         houve_alteracao = False
         disparar_som = False
@@ -346,17 +423,17 @@ def atualizar_kanban(session_kb):
             title_p = atividade.find("p", class_="activity-title")
             if not title_p:
                 continue
-                
+
             texto_acao = title_p.get_text(" ", strip=True)
             link_task = title_p.find("a")
             date_span = title_p.find("small", class_="activity-date")
-            
+
             if not link_task or not date_span:
                 continue
-                
+
             task_id = link_task.get_text(strip=True)
             data_atividade = date_span.get_text(strip=True)
-            
+
             desc_div = atividade.find("div", class_="activity-description")
             titulo_tarefa = desc_div.find("p", class_="activity-task-title").get_text(strip=True) if desc_div else "Sem título"
 
@@ -381,6 +458,8 @@ def atualizar_kanban(session_kb):
             if disparar_som:
                 st.session_state.play_alert = True
 
+    except requests.exceptions.Timeout:
+        st.sidebar.warning("Timeout ao consultar o Kanban (tentará novamente no próximo ciclo).")
     except Exception as e:
         st.sidebar.error(f"Erro ao ler Kanban: {e}")
 
@@ -399,11 +478,17 @@ if "play_alert" not in st.session_state:
 if "editando_id" not in st.session_state:
     st.session_state.editando_id = None
 
-if "session" not in st.session_state or not st.session_state.session:
-    st.session_state.session = login()
+if "session" not in st.session_state:
+    st.session_state.session = None
 
-if "session_kanban" not in st.session_state or not st.session_state.session_kanban:
-    st.session_state.session_kanban = login_kanban()
+if "session_kanban" not in st.session_state:
+    st.session_state.session_kanban = None
+
+if "ultimo_sync_kanban" not in st.session_state:
+    st.session_state.ultimo_sync_kanban = 0.0
+
+if "ultimo_agentes" not in st.session_state:
+    st.session_state.ultimo_agentes = []
 
 # ==============================
 # TRATAMENTO DE AÇÕES (EDITAR E EXCLUIR NO TOPO)
@@ -425,221 +510,206 @@ if "deletar_tarefa" in params:
     st.query_params.clear()
     st.rerun()
 
-session = st.session_state.session
-session_kb = st.session_state.session_kanban
-
-if not session:
-    st.error("Erro no login do PABX")
-    st.stop()
-
-# Coleta de dados antes da renderização
-agentes = get_agentes(session)
-atualizar_kanban(session_kb)
-
 # ==============================
-# RENDERIZAÇÃO DA PÁGINA
+# RENDERIZAÇÃO DA PÁGINA COM AUTOATUALIZAÇÃO VIA FRAGMENT
 # ==============================
 st.markdown('<div class="title">📡 Gestor de ServiceDesk - Intercom</div>', unsafe_allow_html=True)
 
-# Métricas
-livres = sum(1 for _, s in agentes if s == "livre")
-ocupados = sum(1 for _, s in agentes if s == "ocupado")
-pausa = sum(1 for _, s in agentes if s == "pausa")
-agora_br = datetime.now(ZoneInfo("America/Sao_Paulo"))
+@st.fragment(run_every=refresh_rate)
+def render_painel_monitoramento():
+    if st.session_state.session is None:
+        st.session_state.session = login()
 
-st.session_state.historico.append({
-    "time": agora_br,
-    "livres": int(livres),
-    "ocupados": int(ocupados),
-    "pausa": int(pausa)
-})
+    if st.session_state.session_kanban is None:
+        st.session_state.session_kanban = login_kanban()
 
-# 1. CARDS DO TOPO
-col1, col2, col3 = st.columns(3)
-col1.markdown(f'<div class="small-card green">🟢 {livres}<br>Livres</div>', unsafe_allow_html=True)
-col2.markdown(f'<div class="small-card red">🔴 {ocupados}<br>Ocupados</div>', unsafe_allow_html=True)
-col3.markdown(f'<div class="small-card yellow">🟡 {pausa}<br>Pausa</div>', unsafe_allow_html=True)
+    session = st.session_state.session
+    agentes = get_agentes(session)
+    if not st.session_state.session:
+        st.warning("⚠️ Falha ou timeout no login do PABX. Tentando reconectar automaticamente no próximo ciclo...")
 
-st.write("") 
+    agora_ts = datetime.now().timestamp()
+    if (agora_ts - st.session_state.ultimo_sync_kanban) >= refresh_rate:
+        atualizar_kanban(st.session_state.session_kanban)
+        st.session_state.ultimo_sync_kanban = agora_ts
 
-# 2. GRÁFICO
-df_hist = pd.DataFrame(st.session_state.historico)
-if not df_hist.empty:
-    df_hist["time"] = pd.to_datetime(df_hist["time"], errors="coerce")
-    df_hist = df_hist.dropna(subset=["time"]).sort_values("time")
-    
-    for col in ["livres", "ocupados", "pausa"]:
-        if col not in df_hist.columns: df_hist[col] = 0
-        
-    df_hist[["livres", "ocupados", "pausa"]] = df_hist[["livres", "ocupados", "pausa"]].fillna(0).astype(int)
+    # Métricas
+    livres = sum(1 for _, s in agentes if s == "livre")
+    ocupados = sum(1 for _, s in agentes if s == "ocupado")
+    pausa = sum(1 for _, s in agentes if s == "pausa")
+    agora_br = datetime.now(ZoneInfo("America/Sao_Paulo"))
 
-    series = ["livres", "ocupados"]
-    if df_hist["pausa"].sum() > 0:
-        series.append("pausa")
+    st.session_state.historico.append({
+        "time": agora_br,
+        "livres": int(livres),
+        "ocupados": int(ocupados),
+        "pausa": int(pausa)
+    })
+    if len(st.session_state.historico) > MAX_HISTORICO:
+        st.session_state.historico = st.session_state.historico[-MAX_HISTORICO:]
 
-    df_plot = df_hist.copy()
-    for col in ["livres", "ocupados"]:
-        df_plot[col] = df_plot[col].replace(0, None)
+    # 1. CARDS DO TOPO
+    col1, col2, col3 = st.columns(3)
+    col1.markdown(f'<div class="small-card green">🟢 {livres}<br>Livres</div>', unsafe_allow_html=True)
+    col2.markdown(f'<div class="small-card red">🔴 {ocupados}<br>Ocupados</div>', unsafe_allow_html=True)
+    col3.markdown(f'<div class="small-card yellow">🟡 {pausa}<br>Pausa</div>', unsafe_allow_html=True)
 
-    df_melt = df_plot.melt(id_vars=["time"], value_vars=series, var_name="Status", value_name="Quantidade")
-    
-    # GRÁFICO COM CORES DE STATUS
-grafico = df_hist.set_index("time")[["livres", "ocupados", "pausa"]]
+    st.write("")
 
-grafico_melt = grafico.reset_index().melt(
-    id_vars=["time"],
-    var_name="Status",
-    value_name="Quantidade"
-)
+    # 2. GRÁFICO
+    if st.session_state.historico:
+        df_hist = pd.DataFrame(st.session_state.historico[-MAX_HISTORICO:])
+        df_hist["time"] = pd.to_datetime(df_hist["time"], errors="coerce")
+        df_hist = df_hist.dropna(subset=["time"]).sort_values("time")
 
-cores_status = {
-    "livres": "#16a34a",     # Verde
-    "ocupados": "#dc2626",   # Vermelho
-    "pausa": "#eab308"       # Amarelo
-}
+        for col in ["livres", "ocupados", "pausa"]:
+            if col not in df_hist.columns:
+                df_hist[col] = 0
 
-chart = {
-    "data": grafico_melt,
-    "mark": "line",
-    "encoding": {
-        "x": {
-            "field": "time",
-            "type": "temporal",
-            "title": "Horário"
-        },
-        "y": {
-            "field": "Quantidade",
-            "type": "quantitative",
-            "title": "Quantidade"
-        },
-        "color": {
-            "field": "Status",
-            "type": "nominal",
-            "scale": {
-                "domain": ["livres", "ocupados", "pausa"],
-                "range": [
-                    "#16a34a",
-                    "#dc2626",
-                    "#eab308"
-                ]
-            },
-            "legend": {
-                "title": "Status"
+        df_hist[["livres", "ocupados", "pausa"]] = df_hist[["livres", "ocupados", "pausa"]].fillna(0).astype(int)
+
+        grafico_melt = df_hist[["time", "livres", "ocupados", "pausa"]].melt(
+            id_vars=["time"],
+            value_vars=["livres", "ocupados", "pausa"],
+            var_name="Status",
+            value_name="Quantidade"
+        )
+
+        chart = {
+            "data": grafico_melt,
+            "mark": "line",
+            "encoding": {
+                "x": {
+                    "field": "time",
+                    "type": "temporal",
+                    "title": "Horário"
+                },
+                "y": {
+                    "field": "Quantidade",
+                    "type": "quantitative",
+                    "title": "Quantidade"
+                },
+                "color": {
+                    "field": "Status",
+                    "type": "nominal",
+                    "scale": {
+                        "domain": ["livres", "ocupados", "pausa"],
+                        "range": [
+                            "#16a34a",
+                            "#dc2626",
+                            "#eab308"
+                        ]
+                    },
+                    "legend": {
+                        "title": "Status"
+                    }
+                }
             }
         }
-    }
-}
 
-st.vega_lite_chart(
-    grafico_melt,
-    chart,
-    use_container_width=True
-)
+        st.vega_lite_chart(
+            grafico_melt,
+            chart,
+            use_container_width=True
+        )
 
-# 3. WHATSFLUX
-st.write("---")
-msg_retorno, status_whats = login_e_get_status_whatsflux()
-st.subheader("👥 Status do Suporte Técnico (WhatsFlux)")
+    # 3. WHATSFLUX
+    st.write("---")
+    msg_retorno, status_whats = login_e_get_status_whatsflux()
+    st.subheader("👥 Status do Suporte Técnico (WhatsFlux)")
 
-if "OK" in msg_retorno:
-    colunas_tecnicos = st.columns(len(status_whats))
-    for col, (tecnico, status) in zip(colunas_tecnicos, status_whats.items()):
-        with col:
-            badge = '<span style="color: #4ade80; font-weight: bold;">🟢 ONLINE</span>' if status == "online" else '<span style="color: #f87171; font-weight: bold;">🔴 OFFLINE</span>'
-            st.markdown(f"""
-            <div style="background-color: #1e293b; padding: 12px; border-radius: 8px; border: 1px solid #334155; text-align: center;">
-                <div style="font-weight: bold; margin-bottom: 8px; font-size: 15px; color: #f8fafc;">{tecnico}</div>
-                <div>{badge}</div>
-            </div>
-            """, unsafe_allow_html=True)
-else:
-    st.error(f"Erro WhatsFlux: {msg_retorno}")
-
-# 4. KANBAN (TAREFAS PENDENTES)
-st.write("---")
-col_titulo, col_audio = st.columns([3, 1])
-
-with col_titulo:
-    st.subheader("🔔 Fila de tarefa pendente - Kanban")
-
-with col_audio:
-    renderizar_botao_audio()
-
-if st.session_state.get("play_alert", False):
-    st.session_state.play_alert = False
-
-tarefas_exibidas = st.session_state.get("tarefas_kanban", {})
-
-if tarefas_exibidas:
-    for t_id, info in list(tarefas_exibidas.items()):
-        if st.session_state.editando_id == t_id:
-            # =====================================================
-            # MODO DE EDIÇÃO DA TAREFA
-            # =====================================================
-            col_input, col_salvar, col_canc = st.columns([0.76, 0.12, 0.12])
-            with col_input:
-                novo_titulo = st.text_input(
-                    f"Editar Tarefa #{t_id}", 
-                    value=info['titulo'], 
-                    key=f"input_inline_{t_id}",
-                    label_visibility="collapsed"
-                )
-            with col_salvar:
-                if st.button("💾 Salvar", key=f"btn_salvar_in_{t_id}", type="primary", use_container_width=True):
-                    st.session_state.tarefas_kanban[t_id]["titulo"] = novo_titulo
-                    salvar_tarefas(st.session_state.tarefas_kanban)
-                    st.session_state.editando_id = None
-                    st.rerun()
-            with col_canc:
-                if st.button("❌ Cancelar", key=f"btn_canc_in_{t_id}", use_container_width=True):
-                    st.session_state.editando_id = None
-                    st.rerun()
-        else:
-            # =====================================================
-            # MODO DE VISUALIZAÇÃO COM EDIÇÃO/EXCLUSÃO FUNCIONANDO
-            # =====================================================
-            col_card, col_edit, col_del = st.columns([0.90, 0.05, 0.05])
-            
-            with col_card:
+    if "OK" in msg_retorno:
+        colunas_tecnicos = st.columns(len(status_whats))
+        for col, (tecnico, status) in zip(colunas_tecnicos, status_whats.items()):
+            with col:
+                badge = '<span style="color: #4ade80; font-weight: bold;">🟢 ONLINE</span>' if status == "online" else '<span style="color: #f87171; font-weight: bold;">🔴 OFFLINE</span>'
                 st.markdown(f"""
-                <div class="kanban-box">
-                    <div style="display: flex; align-items: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;">
-                        <span style="color:#fbbf24; font-size:18px; margin-right: 8px;">⚠️</span>
-                        <span>
-                            <strong>Tarefa #{t_id}</strong> &nbsp;Criada {info['data_criacao']} &nbsp;|&nbsp; 
-                            <strong>Assunto:</strong> {info['titulo']} &nbsp;|&nbsp; 
-                            <span style="color:#f59e0b; font-weight:bold;">Status: {info['status']}</span>
-                        </span>
-                    </div>
+                <div style="background-color: #1e293b; padding: 12px; border-radius: 8px; border: 1px solid #334155; text-align: center;">
+                    <div style="font-weight: bold; margin-bottom: 8px; font-size: 15px; color: #f8fafc;">{tecnico}</div>
+                    <div>{badge}</div>
                 </div>
                 """, unsafe_allow_html=True)
-                
-            with col_edit:
-                # Botão nativo Streamlit para editar sem recarregar a URL
-                if st.button("✏️", key=f"btn_edt_{t_id}", help="Editar Tarefa", use_container_width=True):
-                    st.session_state.editando_id = t_id
-                    st.rerun()
+    else:
+        st.error(f"Erro WhatsFlux: {msg_retorno}")
 
-            with col_del:
-                # Botão nativo para exclusão rápida
-                if st.button("🗑️", key=f"btn_del_{t_id}", help="Excluir Tarefa", use_container_width=True):
-                    del st.session_state.tarefas_kanban[t_id]
-                    salvar_tarefas(st.session_state.tarefas_kanban)
-                    st.rerun()
+    # 4. KANBAN (TAREFAS PENDENTES)
+    st.write("---")
+    col_titulo, col_audio = st.columns([3, 1])
 
-            # Espaçamento mínimo entre os cards
-            st.markdown('<div style="margin-bottom: 4px;"></div>', unsafe_allow_html=True)
-else:
-    st.info("Nenhuma tarefa pendente registrada no painel.")
+    with col_titulo:
+        st.subheader("🔔 Fila de tarefa pendente - Kanban")
 
-# 5. AGENTES DE PLANTÃO
-st.write("---")
-st.subheader("👨‍💻 Agentes de Plantão")
-df_agentes = pd.DataFrame(agentes, columns=["Nome", "Status"])
-st.dataframe(df_agentes, use_container_width=True)
+    with col_audio:
+        renderizar_botao_audio()
 
-# ==============================
-# AUTO ATUALIZAR
-# ==============================
-time.sleep(refresh_rate)
-st.rerun()
+    if st.session_state.get("play_alert", False):
+        st.session_state.play_alert = False
+
+    tarefas_exibidas = st.session_state.get("tarefas_kanban", {})
+
+    if tarefas_exibidas:
+        for t_id, info in list(tarefas_exibidas.items()):
+            if st.session_state.editando_id == t_id:
+                # =====================================================
+                # MODO DE EDIÇÃO DA TAREFA
+                # =====================================================
+                col_input, col_salvar, col_canc = st.columns([0.76, 0.12, 0.12])
+                with col_input:
+                    novo_titulo = st.text_input(
+                        f"Editar Tarefa #{t_id}",
+                        value=info['titulo'],
+                        key=f"input_inline_{t_id}",
+                        label_visibility="collapsed"
+                    )
+                with col_salvar:
+                    if st.button("💾 Salvar", key=f"btn_salvar_in_{t_id}", type="primary", use_container_width=True):
+                        st.session_state.tarefas_kanban[t_id]["titulo"] = novo_titulo
+                        salvar_tarefas(st.session_state.tarefas_kanban)
+                        st.session_state.editando_id = None
+                        st.rerun()
+                with col_canc:
+                    if st.button("❌ Cancelar", key=f"btn_canc_in_{t_id}", use_container_width=True):
+                        st.session_state.editando_id = None
+                        st.rerun()
+            else:
+                # =====================================================
+                # MODO DE VISUALIZAÇÃO COM EDIÇÃO/EXCLUSÃO FUNCIONANDO
+                # =====================================================
+                col_card, col_edit, col_del = st.columns([0.90, 0.05, 0.05])
+
+                with col_card:
+                    st.markdown(f"""
+                    <div class="kanban-box">
+                        <div style="display: flex; align-items: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;">
+                            <span style="color:#fbbf24; font-size:18px; margin-right: 8px;">⚠️</span>
+                            <span>
+                                <strong>Tarefa #{t_id}</strong> &nbsp;Criada {info['data_criacao']} &nbsp;|&nbsp; 
+                                <strong>Assunto:</strong> {info['titulo']} &nbsp;|&nbsp; 
+                                <span style="color:#f59e0b; font-weight:bold;">Status: {info['status']}</span>
+                            </span>
+                        </div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                with col_edit:
+                    if st.button("✏️", key=f"btn_edt_{t_id}", help="Editar Tarefa", use_container_width=True):
+                        st.session_state.editando_id = t_id
+                        st.rerun()
+
+                with col_del:
+                    if st.button("🗑️", key=f"btn_del_{t_id}", help="Excluir Tarefa", use_container_width=True):
+                        del st.session_state.tarefas_kanban[t_id]
+                        salvar_tarefas(st.session_state.tarefas_kanban)
+                        st.rerun()
+
+                st.markdown('<div style="margin-bottom: 4px;"></div>', unsafe_allow_html=True)
+    else:
+        st.info("Nenhuma tarefa pendente registrada no painel.")
+
+    # 5. AGENTES DE PLANTÃO
+    st.write("---")
+    st.subheader("👨‍💻 Agentes de Plantão")
+    df_agentes = pd.DataFrame(agentes, columns=["Nome", "Status"])
+    st.dataframe(df_agentes, use_container_width=True)
+
+render_painel_monitoramento()
