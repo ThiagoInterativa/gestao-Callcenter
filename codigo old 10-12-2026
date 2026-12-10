@@ -31,7 +31,8 @@ KANBAN_USER = st.secrets["KANBAN_USER"]
 KANBAN_PASS = st.secrets["KANBAN_PASS"]
 
 TAREFAS_FILE = "tarefas_pendentes.json"
-HTTP_TIMEOUT = 8
+HTTP_TIMEOUT = 4
+MAX_HISTORICO = 300
 
 # ==============================
 # CONTROLE DE ATUALIZAÇÃO (BARRA LATERAL)
@@ -196,6 +197,22 @@ def remover_acentos(txt):
         if unicodedata.category(c) != 'Mn'
     )
 
+def sessao_pabx_valida(html_text, final_url):
+    if not html_text or final_url == LOGIN_URL or "login" in final_url.lower():
+        return False
+    soup = BeautifulSoup(html_text, "html.parser")
+    if soup.find("input", {"name": "senha"}) or soup.find("input", {"name": "login"}):
+        return False
+    return soup.find("table") is not None
+
+def sessao_kanban_valida(html_text, final_url):
+    if not html_text or "AuthController" in final_url or "action=login" in final_url:
+        return False
+    soup = BeautifulSoup(html_text, "html.parser")
+    if soup.find("input", {"name": "password"}) and soup.find("input", {"name": "username"}):
+        return False
+    return True
+
 # ==============================
 # LOGINS E SCRAPING
 # ==============================
@@ -216,7 +233,9 @@ def login():
         }
         res = session.post(LOGIN_URL, data=payload, timeout=HTTP_TIMEOUT)
         res.raise_for_status()
-        return session if res.url != LOGIN_URL else None
+        if res.url == LOGIN_URL:
+            return None
+        return session
     except Exception:
         return None
 
@@ -241,46 +260,63 @@ def login_kanban():
 
         res = session.post(KANBAN_LOGIN_URL, data=payload, timeout=HTTP_TIMEOUT)
         res.raise_for_status()
+        if not sessao_kanban_valida(res.text, res.url):
+            return None
         return session
     except Exception:
         return None
 
+def _parse_agentes(html_text):
+    soup = BeautifulSoup(html_text, "html.parser")
+    tabela = soup.find("table")
+    agentes = []
+
+    if not tabela:
+        return []
+
+    for linha in tabela.find_all("tr"):
+        cols = linha.find_all("td")
+        if len(cols) >= 3:
+            nome = cols[0].get_text(" ", strip=True).split("Última chamada")[0].strip()
+            status_txt = remover_acentos(cols[2].get_text(strip=True).lower())
+
+            if "pausa" in status_txt:
+                status = "pausa"
+            elif "ocupado" in status_txt or "falando" in status_txt:
+                status = "ocupado"
+            elif "livre" in status_txt:
+                status = "livre"
+            elif "indisponivel" in status_txt:
+                status = "offline"
+            else:
+                status = "offline"
+
+            if nome:
+                agentes.append((nome, status))
+    return agentes
+
 def get_agentes(session):
     if not session:
-        return []
+        session = login()
+        st.session_state.session = session
+        if not session:
+            return st.session_state.get("ultimo_agentes", [])
+
     try:
         r = session.get(MONITOR_URL, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        tabela = soup.find("table")
-        agentes = []
+        if not sessao_pabx_valida(r.text, r.url):
+            st.session_state.session = None
+            return st.session_state.get("ultimo_agentes", [])
 
-        if not tabela:
-            return []
-
-        for linha in tabela.find_all("tr"):
-            cols = linha.find_all("td")
-            if len(cols) >= 3:
-                nome = cols[0].get_text(" ", strip=True).split("Última chamada")[0].strip()
-                status_txt = remover_acentos(cols[2].get_text(strip=True).lower())
-
-                if "pausa" in status_txt:
-                    status = "pausa"
-                elif "ocupado" in status_txt or "falando" in status_txt:
-                    status = "ocupado"
-                elif "livre" in status_txt:
-                    status = "livre"
-                elif "indisponivel" in status_txt:
-                    status = "offline"
-                else:
-                    status = "offline"
-
-                if nome:
-                    agentes.append((nome, status))
+        agentes = _parse_agentes(r.text)
+        st.session_state.ultimo_agentes = agentes
         return agentes
     except Exception:
-        return []
+        st.session_state.session = None
+        return st.session_state.get("ultimo_agentes", [])
 
+@st.cache_data(ttl=30, show_spinner=False)
 def login_e_get_status_whatsflux():
     login_api_url = "https://api.whatsflux.com.br/auth/login"
     users_api_url = "https://api.whatsflux.com.br/users"
@@ -304,9 +340,14 @@ def login_e_get_status_whatsflux():
     except KeyError:
         return "Configure o Secrets (WHATSFLUX_EMAIL / WHATSFLUX_SENHA)", {}
 
+    def normalizar(texto):
+        if not texto:
+            return ""
+        return unicodedata.normalize('NFKD', texto).encode('ASCII', 'ignore').decode('ASCII').lower().strip()
+
     try:
         payload = {"email": email_whats, "password": senha_whats}
-        res_login = session.post(login_api_url, json=payload, timeout=10)
+        res_login = session.post(login_api_url, json=payload, timeout=HTTP_TIMEOUT)
 
         if res_login.status_code not in [200, 201, 302]:
             return f"Falha Auth (HTTP {res_login.status_code})", {}
@@ -316,17 +357,21 @@ def login_e_get_status_whatsflux():
         if token:
             session.headers.update({"Authorization": f"Bearer {token}"})
 
-        res_users = session.get(users_api_url, timeout=10)
+        res_users = session.get(users_api_url, timeout=HTTP_TIMEOUT)
+        if res_users.status_code in [401, 403]:
+            res_login = session.post(login_api_url, json=payload, timeout=HTTP_TIMEOUT)
+            if res_login.status_code in [200, 201, 302]:
+                dados_resposta = res_login.json()
+                token = dados_resposta.get("token") or dados_resposta.get("access_token")
+                if token:
+                    session.headers.update({"Authorization": f"Bearer {token}"})
+                res_users = session.get(users_api_url, timeout=HTTP_TIMEOUT)
+
         if res_users.status_code != 200:
             return f"Erro API Users ({res_users.status_code})", {}
 
         resposta_json = res_users.json()
         dados_usuarios = resposta_json.get("users", [])
-
-        def normalizar(texto):
-            if not texto:
-                return ""
-            return unicodedata.normalize('NFKD', texto).encode('ASCII', 'ignore').decode('ASCII').lower().strip()
 
         for usuario in dados_usuarios:
             nome_usuario = usuario.get("name", "")
@@ -344,17 +389,30 @@ def login_e_get_status_whatsflux():
     except Exception as e:
         return f"Erro de Conexão ({str(e)[:20]})", {}
 
+def _buscar_html_kanban(session_kb):
+    r = session_kb.get(KANBAN_URL, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    if not sessao_kanban_valida(r.text, r.url):
+        st.session_state.session_kanban = None
+        return None
+    return r.text
+
 def atualizar_kanban(session_kb):
     """
-    Sincroniza com o Kanban sem duplicar tarefas e respeita as edições locais.
+    Sincroniza com o Kanban no intervalo definido sem duplicar tarefas e respeita as edições locais.
     """
-    if not session_kb:
-        return
-
     try:
-        r = session_kb.get(KANBAN_URL, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
+        if not session_kb:
+            session_kb = login_kanban()
+            st.session_state.session_kanban = session_kb
+            if not session_kb:
+                return
+
+        html_kanban = _buscar_html_kanban(session_kb)
+        if not html_kanban:
+            return
+
+        soup = BeautifulSoup(html_kanban, "html.parser")
         atividades = soup.find_all("div", class_="activity-content")
 
         tarefas_atuais = st.session_state.tarefas_kanban.copy()
@@ -426,6 +484,12 @@ if "session" not in st.session_state:
 if "session_kanban" not in st.session_state:
     st.session_state.session_kanban = None
 
+if "ultimo_sync_kanban" not in st.session_state:
+    st.session_state.ultimo_sync_kanban = 0.0
+
+if "ultimo_agentes" not in st.session_state:
+    st.session_state.ultimo_agentes = []
+
 # ==============================
 # TRATAMENTO DE AÇÕES (EDITAR E EXCLUIR NO TOPO)
 # ==============================
@@ -453,30 +517,21 @@ st.markdown('<div class="title">📡 Gestor de ServiceDesk - Intercom</div>', un
 
 @st.fragment(run_every=refresh_rate)
 def render_painel_monitoramento():
-    if not st.session_state.session:
+    if st.session_state.session is None:
         st.session_state.session = login()
 
-    if not st.session_state.session_kanban:
+    if st.session_state.session_kanban is None:
         st.session_state.session_kanban = login_kanban()
 
     session = st.session_state.session
-    session_kb = st.session_state.session_kanban
-
-    if not session:
+    agentes = get_agentes(session)
+    if not st.session_state.session:
         st.warning("⚠️ Falha ou timeout no login do PABX. Tentando reconectar automaticamente no próximo ciclo...")
-        agentes = []
-    else:
-        agentes = get_agentes(session)
-        if not agentes:
-            st.session_state.session = login()
-            agentes = get_agentes(st.session_state.session)
 
-    if session_kb:
-        atualizar_kanban(session_kb)
-    else:
-        st.session_state.session_kanban = login_kanban()
-        if st.session_state.session_kanban:
-            atualizar_kanban(st.session_state.session_kanban)
+    agora_ts = datetime.now().timestamp()
+    if (agora_ts - st.session_state.ultimo_sync_kanban) >= refresh_rate:
+        atualizar_kanban(st.session_state.session_kanban)
+        st.session_state.ultimo_sync_kanban = agora_ts
 
     # Métricas
     livres = sum(1 for _, s in agentes if s == "livre")
@@ -490,6 +545,8 @@ def render_painel_monitoramento():
         "ocupados": int(ocupados),
         "pausa": int(pausa)
     })
+    if len(st.session_state.historico) > MAX_HISTORICO:
+        st.session_state.historico = st.session_state.historico[-MAX_HISTORICO:]
 
     # 1. CARDS DO TOPO
     col1, col2, col3 = st.columns(3)
@@ -500,8 +557,8 @@ def render_painel_monitoramento():
     st.write("")
 
     # 2. GRÁFICO
-    df_hist = pd.DataFrame(st.session_state.historico)
-    if not df_hist.empty:
+    if st.session_state.historico:
+        df_hist = pd.DataFrame(st.session_state.historico[-MAX_HISTORICO:])
         df_hist["time"] = pd.to_datetime(df_hist["time"], errors="coerce")
         df_hist = df_hist.dropna(subset=["time"]).sort_values("time")
 
@@ -511,30 +568,12 @@ def render_painel_monitoramento():
 
         df_hist[["livres", "ocupados", "pausa"]] = df_hist[["livres", "ocupados", "pausa"]].fillna(0).astype(int)
 
-        series = ["livres", "ocupados"]
-        if df_hist["pausa"].sum() > 0:
-            series.append("pausa")
-
-        df_plot = df_hist.copy()
-        for col in ["livres", "ocupados"]:
-            df_plot[col] = df_plot[col].replace(0, None)
-
-        df_melt = df_plot.melt(id_vars=["time"], value_vars=series, var_name="Status", value_name="Quantidade")
-
-        # GRÁFICO COM CORES DE STATUS
-        grafico = df_hist.set_index("time")[["livres", "ocupados", "pausa"]]
-
-        grafico_melt = grafico.reset_index().melt(
+        grafico_melt = df_hist[["time", "livres", "ocupados", "pausa"]].melt(
             id_vars=["time"],
+            value_vars=["livres", "ocupados", "pausa"],
             var_name="Status",
             value_name="Quantidade"
         )
-
-        cores_status = {
-            "livres": "#16a34a",     # Verde
-            "ocupados": "#dc2626",   # Vermelho
-            "pausa": "#eab308"       # Amarelo
-        }
 
         chart = {
             "data": grafico_melt,
