@@ -267,11 +267,7 @@ def login_kanban():
         return None
 
 def _normalizar_agente_plantao(nome):
-    nome_limpo = " ".join(nome.split())
-    nome_sem_acento = remover_acentos(nome_limpo).lower()
-    if "gabriel tomaz" in nome_sem_acento or "gabriel" in nome_sem_acento or "108" in nome_sem_acento or "107" in nome_sem_acento:
-        return "Gabriel Tomaz"
-    return nome_limpo
+    return " ".join(nome.split())
 
 def _parse_agentes(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
