@@ -266,6 +266,13 @@ def login_kanban():
     except Exception:
         return None
 
+def _normalizar_agente_plantao(nome):
+    nome_limpo = " ".join(nome.split())
+    nome_sem_acento = remover_acentos(nome_limpo).lower()
+    if "gabriel tomaz" in nome_sem_acento or "gabriel" in nome_sem_acento or "108" in nome_sem_acento or "107" in nome_sem_acento:
+        return "Gabriel Tomaz (107)"
+    return nome_limpo
+
 def _parse_agentes(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
     tabela = soup.find("table")
@@ -292,7 +299,7 @@ def _parse_agentes(html_text):
                 status = "offline"
 
             if nome:
-                agentes.append((nome, status))
+                agentes.append((_normalizar_agente_plantao(nome), status))
     return agentes
 
 def get_agentes(session):
@@ -300,21 +307,21 @@ def get_agentes(session):
         session = login()
         st.session_state.session = session
         if not session:
-            return st.session_state.get("ultimo_agentes", [])
+            return [(_normalizar_agente_plantao(n), s) for n, s in st.session_state.get("ultimo_agentes", [])]
 
     try:
         r = session.get(MONITOR_URL, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         if not sessao_pabx_valida(r.text, r.url):
             st.session_state.session = None
-            return st.session_state.get("ultimo_agentes", [])
+            return [(_normalizar_agente_plantao(n), s) for n, s in st.session_state.get("ultimo_agentes", [])]
 
         agentes = _parse_agentes(r.text)
         st.session_state.ultimo_agentes = agentes
         return agentes
     except Exception:
         st.session_state.session = None
-        return st.session_state.get("ultimo_agentes", [])
+        return [(_normalizar_agente_plantao(n), s) for n, s in st.session_state.get("ultimo_agentes", [])]
 
 @st.cache_data(ttl=30, show_spinner=False)
 def login_e_get_status_whatsflux():
