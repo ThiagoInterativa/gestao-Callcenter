@@ -7,61 +7,12 @@ from zoneinfo import ZoneInfo
 import unicodedata
 import json
 import os
-import hmac
-import hashlib
 
 st.set_page_config(
     page_title="Gestor de ServiceDesk",
     page_icon="📈​",
     layout="wide"
 )
-
-# ==============================
-# AUTENTICAÇÃO DO PAINEL (GATE)
-# ==============================
-def _hash_senha(senha: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac(
-        "sha256",
-        senha.encode("utf-8"),
-        salt.encode("utf-8"),
-        200_000,
-    ).hex()
-
-def exigir_login() -> bool:
-    if st.session_state.get("auth_ok"):
-        return True
-
-    st.title("🔒 Login — Gestor de ServiceDesk")
-    with st.form("login_form"):
-        usuario = st.text_input("Usuário").strip()
-        senha = st.text_input("Senha", type="password")
-        entrar = st.form_submit_button("Entrar", type="primary")
-
-    if not entrar:
-        return False
-
-    tentativas = st.session_state.get("login_tentativas", 0)
-    if tentativas >= 5:
-        st.error("Muitas tentativas inválidas nesta sessão. Recarregue a página.")
-        return False
-
-    usuarios = st.secrets.get("painel_auth", {})
-    cfg = usuarios.get(usuario)
-    if cfg and cfg.get("salt") and cfg.get("hash"):
-        hash_esperado = "".join(str(cfg["hash"]).split())
-        salt_esperado = "".join(str(cfg["salt"]).split())
-        if hmac.compare_digest(_hash_senha(senha, salt_esperado), hash_esperado):
-            st.session_state["auth_ok"] = True
-            st.session_state["auth_user"] = usuario
-            st.session_state["login_tentativas"] = 0
-            st.rerun()
-
-    st.session_state["login_tentativas"] = tentativas + 1
-    st.error("Usuário ou senha inválidos.")
-    return False
-
-if not exigir_login():
-    st.stop()
 
 # ==============================
 # CONFIG
@@ -87,11 +38,6 @@ MAX_HISTORICO = 300
 # CONTROLE DE ATUALIZAÇÃO (BARRA LATERAL)
 # ==============================
 st.sidebar.header("⚙️ Configurações")
-st.sidebar.caption(f"Usuário: {st.session_state.get('auth_user', '')}")
-if st.sidebar.button("🚪 Sair"):
-    st.session_state.clear()
-    st.rerun()
-
 refresh_rate = st.sidebar.slider(
     "Tempo de atualização (segundos)",
     min_value=10,
