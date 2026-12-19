@@ -48,7 +48,9 @@ def exigir_login() -> bool:
     usuarios = st.secrets.get("painel_auth", {})
     cfg = usuarios.get(usuario)
     if cfg and cfg.get("salt") and cfg.get("hash"):
-        if hmac.compare_digest(_hash_senha(senha, str(cfg["salt"])), str(cfg["hash"])):
+        hash_esperado = "".join(str(cfg["hash"]).split())
+        salt_esperado = "".join(str(cfg["salt"]).split())
+        if hmac.compare_digest(_hash_senha(senha, salt_esperado), hash_esperado):
             st.session_state["auth_ok"] = True
             st.session_state["auth_user"] = usuario
             st.session_state["login_tentativas"] = 0
