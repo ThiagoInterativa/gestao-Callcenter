@@ -22,8 +22,8 @@ st.set_page_config(
 LOGIN_URL = "https://pabx.evence.com.br/login"
 MONITOR_URL = "https://pabx.evence.com.br/callcenter/monitoramentoAgentes/detalhes?agentes=46,47,49,50,51,53"
 
-KANBAN_LOGIN_URL = "https://kanban.interativanet.com.br/?controller=AuthController&action=check"
-KANBAN_URL = "https://kanban.interativanet.com.br/?controller=ProjectOverviewController&action=show&project_id=1&search=status%3Aopen"
+KANBAN_LOGIN_URL = "https://utils.pharmus.com.br/kanban/?controller=AuthController&action=login"
+KANBAN_URL = "https://utils.pharmus.com.br/kanban/?controller=ProjectOverviewController&action=show&project_id=1&search=status%3Aopen"
 
 EMAIL = st.secrets["EMAIL"]
 SENHA = st.secrets["SENHA"]
