@@ -22,8 +22,10 @@ st.set_page_config(
 LOGIN_URL = "https://pabx.evence.com.br/login"
 MONITOR_URL = "https://pabx.evence.com.br/callcenter/monitoramentoAgentes/detalhes?agentes=46,47,49,50,51,53"
 
-KANBAN_LOGIN_URL = "https://utils.pharmus.com.br/kanban/?controller=AuthController&action=login"
-KANBAN_URL = "https://utils.pharmus.com.br/kanban/?controller=ProjectOverviewController&action=show&project_id=1&search=status%3Aopen"
+KANBAN_BASE_URL = "https://utils.pharmus.com.br/kanban/"
+KANBAN_LOGIN_PAGE_URL = f"{KANBAN_BASE_URL}?controller=AuthController&action=login"
+KANBAN_LOGIN_URL = f"{KANBAN_BASE_URL}?controller=AuthController&action=check"
+KANBAN_URL = f"{KANBAN_BASE_URL}?controller=ProjectOverviewController&action=show&project_id=1&search=status%3Aopen"
 
 EMAIL = st.secrets["EMAIL"]
 SENHA = st.secrets["SENHA"]
@@ -201,10 +203,11 @@ def remover_acentos(txt):
         if unicodedata.category(c) != 'Mn'
     )
 
-def registrar_log_diag(servico, status, detalhe="", latencia_ms=None):
+def registrar_log_diag(servico, status, detalhe="", latencia_ms=None, url=""):
     st.session_state.diag_status[servico] = {
         "status": status,
         "detalhe": detalhe,
+        "url": url,
         "latencia_ms": f"{latencia_ms:.0f} ms" if latencia_ms is not None else "-",
         "ultima_checagem": datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%H:%M:%S")
     }
@@ -237,7 +240,7 @@ def login():
         soup = BeautifulSoup(r.text, "html.parser")
         token_el = soup.find("input", {"name": "_token"})
         if not token_el or not token_el.get("value"):
-            registrar_log_diag("PABX", "ERRO", "Token CSRF (_token) não encontrado no HTML", (time.perf_counter() - t0) * 1000)
+            registrar_log_diag("PABX", "ERRO", "Token CSRF (_token) não encontrado no HTML", (time.perf_counter() - t0) * 1000, LOGIN_URL)
             return None
 
         payload = {
@@ -249,22 +252,19 @@ def login():
         res.raise_for_status()
         lat = (time.perf_counter() - t0) * 1000
         if res.url == LOGIN_URL:
-            registrar_log_diag("PABX", "ERRO", f"Login recusado (permaneceu em {res.url})", lat)
+            registrar_log_diag("PABX", "ERRO", f"Login recusado (permaneceu em {res.url})", lat, LOGIN_URL)
             return None
-        registrar_log_diag("PABX", "OK", f"Login OK (HTTP {res.status_code})", lat)
+        registrar_log_diag("PABX", "OK", f"Login OK (HTTP {res.status_code})", lat, res.url)
         return session
     except Exception as e:
-        registrar_log_diag("PABX", "ERRO", f"{type(e).__name__}: {str(e)}", (time.perf_counter() - t0) * 1000)
+        registrar_log_diag("PABX", "ERRO", f"{type(e).__name__}: {str(e)}", (time.perf_counter() - t0) * 1000, LOGIN_URL)
         return None
 
 def login_kanban():
     session = requests.Session()
     t0 = time.perf_counter()
     try:
-        r = session.get(
-            "https://kanban.interativanet.com.br/?controller=AuthController&action=login",
-            timeout=HTTP_TIMEOUT
-        )
+        r = session.get(KANBAN_LOGIN_PAGE_URL, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
         csrf_token = soup.find("input", {"name": "csrf_token"})
@@ -281,12 +281,12 @@ def login_kanban():
         res.raise_for_status()
         lat = (time.perf_counter() - t0) * 1000
         if not sessao_kanban_valida(res.text, res.url):
-            registrar_log_diag("Kanban", "ERRO", "Credenciais recusadas ou sessão inválida após POST", lat)
+            registrar_log_diag("Kanban", "ERRO", f"Credenciais recusadas ou sessão inválida após POST ({res.url})", lat, KANBAN_LOGIN_URL)
             return None
-        registrar_log_diag("Kanban", "OK", f"Login OK (HTTP {res.status_code})", lat)
+        registrar_log_diag("Kanban", "OK", f"Login OK (HTTP {res.status_code})", lat, res.url)
         return session
     except Exception as e:
-        registrar_log_diag("Kanban", "ERRO", f"{type(e).__name__}: {str(e)}", (time.perf_counter() - t0) * 1000)
+        registrar_log_diag("Kanban", "ERRO", f"{type(e).__name__}: {str(e)}", (time.perf_counter() - t0) * 1000, KANBAN_LOGIN_URL)
         return None
 
 def _normalizar_agente_plantao(nome):
@@ -335,16 +335,16 @@ def get_agentes(session):
         lat = (time.perf_counter() - t0) * 1000
         if not sessao_pabx_valida(r.text, r.url):
             st.session_state.session = None
-            registrar_log_diag("PABX", "ERRO", "Sessão expirada ou tabela ausente no monitoramento", lat)
+            registrar_log_diag("PABX", "ERRO", "Sessão expirada ou tabela ausente no monitoramento", lat, MONITOR_URL)
             return [(_normalizar_agente_plantao(n), s) for n, s in st.session_state.get("ultimo_agentes", [])]
 
         agentes = _parse_agentes(r.text)
         st.session_state.ultimo_agentes = agentes
-        registrar_log_diag("PABX", "OK", f"{len(agentes)} agente(s) lido(s) (HTTP {r.status_code})", lat)
+        registrar_log_diag("PABX", "OK", f"{len(agentes)} agente(s) lido(s) (HTTP {r.status_code})", lat, MONITOR_URL)
         return agentes
     except Exception as e:
         st.session_state.session = None
-        registrar_log_diag("PABX", "ERRO", f"{type(e).__name__}: {str(e)}", (time.perf_counter() - t0) * 1000)
+        registrar_log_diag("PABX", "ERRO", f"{type(e).__name__}: {str(e)}", (time.perf_counter() - t0) * 1000, MONITOR_URL)
         return [(_normalizar_agente_plantao(n), s) for n, s in st.session_state.get("ultimo_agentes", [])]
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -427,9 +427,9 @@ def _buscar_html_kanban(session_kb):
     lat = (time.perf_counter() - t0) * 1000
     if not sessao_kanban_valida(r.text, r.url):
         st.session_state.session_kanban = None
-        registrar_log_diag("Kanban", "ERRO", "Sessão do Kanban expirou durante consulta", lat)
+        registrar_log_diag("Kanban", "ERRO", f"Sessão do Kanban expirou durante consulta ({r.url})", lat, KANBAN_URL)
         return None
-    registrar_log_diag("Kanban", "OK", f"Página carregada (HTTP {r.status_code})", lat)
+    registrar_log_diag("Kanban", "OK", f"Página carregada (HTTP {r.status_code})", lat, KANBAN_URL)
     return r.text
 
 def atualizar_kanban(session_kb):
@@ -494,10 +494,10 @@ def atualizar_kanban(session_kb):
                 st.session_state.play_alert = True
 
     except requests.exceptions.Timeout:
-        registrar_log_diag("Kanban", "ERRO", "Timeout ao consultar o Kanban")
+        registrar_log_diag("Kanban", "ERRO", "Timeout ao consultar o Kanban", url=KANBAN_URL)
         st.sidebar.warning("Timeout ao consultar o Kanban (tentará novamente no próximo ciclo).")
     except Exception as e:
-        registrar_log_diag("Kanban", "ERRO", f"{type(e).__name__}: {str(e)}")
+        registrar_log_diag("Kanban", "ERRO", f"{type(e).__name__}: {str(e)}", url=KANBAN_URL)
         st.sidebar.error(f"Erro ao ler Kanban: {e}")
 
 # ==============================
@@ -510,8 +510,24 @@ def renderizar_diagnostico():
             f"Timeout HTTP: {HTTP_TIMEOUT}s | Intervalo: {refresh_rate}s"
         )
 
+        # 0. Endpoints ativos
+        st.markdown("**Endpoints Configurados:**")
+        st.code(
+            f"PABX Login:  {LOGIN_URL}\n"
+            f"PABX Monitor:{MONITOR_URL}\n"
+            f"Kanban Login:{KANBAN_LOGIN_PAGE_URL}\n"
+            f"Kanban Auth: {KANBAN_LOGIN_URL}\n"
+            f"Kanban Feed: {KANBAN_URL}",
+            language="text"
+        )
+
         # 1. Tabela de status das integrações
         linhas_diag = []
+        urls_padrao = {
+            "PABX": MONITOR_URL,
+            "Kanban": KANBAN_URL,
+            "WhatsFlux": "https://api.whatsflux.com.br/auth/login"
+        }
         for srv in ["PABX", "Kanban", "WhatsFlux"]:
             info = st.session_state.diag_status.get(srv, {})
             status = info.get("status", "PENDENTE")
@@ -521,6 +537,7 @@ def renderizar_diagnostico():
                 "Status": f"{icone} {status}",
                 "Latência": info.get("latencia_ms", "-"),
                 "Última Checagem": info.get("ultima_checagem", "-"),
+                "URL": info.get("url") or urls_padrao[srv],
                 "Detalhe": info.get("detalhe", "Aguardando execução")
             })
         st.dataframe(pd.DataFrame(linhas_diag), use_container_width=True, hide_index=True)
@@ -556,8 +573,15 @@ def renderizar_diagnostico():
                 st.session_state.session_kanban = login_kanban()
                 if st.session_state.session_kanban:
                     atualizar_kanban(st.session_state.session_kanban)
-                msg_wf, _ = login_e_get_status_whatsflux()
-                registrar_log_diag("WhatsFlux", "OK" if "OK" in msg_wf else "ERRO", msg_wf)
+                t0_wf = time.perf_counter()
+                msg_wf, status_wf = login_e_get_status_whatsflux()
+                registrar_log_diag(
+                    "WhatsFlux",
+                    "OK" if "OK" in msg_wf else "ERRO",
+                    msg_wf if "OK" not in msg_wf else f"{sum(1 for s in status_wf.values() if s == 'online')}/{len(status_wf)} online",
+                    (time.perf_counter() - t0_wf) * 1000,
+                    "https://api.whatsflux.com.br/auth/login"
+                )
                 st.rerun()
 
 # ==============================
@@ -721,7 +745,8 @@ def render_painel_monitoramento():
         "WhatsFlux",
         "OK" if "OK" in msg_retorno else "ERRO",
         msg_retorno if "OK" not in msg_retorno else f"{sum(1 for s in status_whats.values() if s == 'online')}/{len(status_whats)} online",
-        (time.perf_counter() - t0_wf) * 1000
+        (time.perf_counter() - t0_wf) * 1000,
+        "https://api.whatsflux.com.br/auth/login"
     )
     st.subheader("👥 Status do Suporte Técnico (WhatsFlux)")
 
